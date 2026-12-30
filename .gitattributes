@@ -1,0 +1,8 @@
+# Every text file is stored and checked out with LF line endings, on every OS.
+# Shell scripts, Makefiles and $readmemh inputs break with CRLF.
+* text=auto eol=lf
+
+*.bin   binary
+*.elf   binary
+*.png   binary
+*.svg   text eol=lf

@@ -1,0 +1,22 @@
+# Toolchain installed by scripts/setup.sh
+/.tools/
+
+# Everything the Makefile and scripts generate
+/build/
+
+# Waveforms and simulator by-products written outside build/
+*.vcd
+*.fst
+coverage.dat
+
+# Python
+__pycache__/
+*.pyc
+/.venv/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

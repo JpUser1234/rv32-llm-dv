@@ -1,0 +1,47 @@
+# Lint, the phase 0 UVM hello-world and the phase 2 smoke suite on every push.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true          # third_party/; riscv-tests' own env submodule is not needed
+
+      # Verilator and Spike take a while to build; they only change with setup.sh.
+      - name: Restore tools
+        uses: actions/cache@v4
+        with:
+          path: .tools
+          key: tools-ubuntu-24.04-${{ hashFiles('scripts/setup.sh') }}
+
+      - name: Install tools
+        run: bash scripts/setup.sh --deps
+
+      - name: Lint
+        run: make lint
+
+      - name: UVM hello-world
+        run: make uvm-hello
+
+      - name: Smoke suite
+        run: python3 scripts/regress.py run --suite smoke
+
+      - name: Smoke suite with random memory delays
+        run: python3 scripts/regress.py run --suite smoke --delay 3 --seeds 3 --out build/results-delay.jsonl
+
+      - name: Keep results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: |
+            build/results*.jsonl
+            build/runs/
+          if-no-files-found: ignore
