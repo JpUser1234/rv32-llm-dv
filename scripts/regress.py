@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """regress.py: the only entry point for regressions (ARCHITECTURE.md 8).
 
-    regress.py run --suite smoke|bugs [--seeds N] [-j J] [--config C]
+    regress.py run --suite smoke|bugs|llm [--seeds N] [-j J] [--config C]
     regress.py run --test rv32ui/add [--test ...] [--seed S] [--bug N] [--delay N]
     regress.py triage [results.jsonl]
     regress.py repro <run_id> [results.jsonl]
@@ -17,11 +17,23 @@ Suites
   smoke   every directed test, rv32ui and rv32um, on mul_fast and mul_iter
   bugs    the smoke tests on the BUG_INJECT build, once per injected defect,
           plus a control run with no defect active
+  llm     the language model on mul_fast and mul_iter (ARCHITECTURE.md 9.3):
+          llm/short (8 positions, the UART output must equal the host
+          build's) and llm/lockstep (the first 100,000 instructions against
+          Spike). Add --delay N for random bus delays. The whole 256-position
+          run is `--test llm/full`: 1 to 2 hours per configuration.
   nightly needs the random program generator (phase 3), not available yet
 
+How each program runs comes from the files next to it in build/sw/ (the
+Makefile writes them): .trace means compare every retirement with Spike,
+.trap_pc means the program must trap there, .expected means its UART output
+must equal that file, .plusargs adds plusargs and .timeout sets the
+wall-clock limit in seconds.
+
 A run passes only if the simulator exits normally, the log has TEST PASSED
-and no error line, and the trace comparison covered more than zero
-instructions. Programs that trap on purpose do not use the trace
+and no error line, and its check covered something: the trace comparison
+compared more than zero instructions, or the UART output equals the
+expected output. Programs that trap on purpose do not use the trace
 (ARCHITECTURE.md 6.4); for them the harness checks the trap itself.
 
 Every run reproduces from (git sha, test name, seed): the seed drives the
@@ -65,9 +77,17 @@ EXPECTED_OUTPUT = {
     "directed/uart": "hello from rv32-llm-dv\n",
 }
 
+# The language model's regression programs (Makefile: llm-sw). The suite
+# runs the first two; llm/full only when asked for with --test.
+LLM_TESTS = ["llm/short", "llm/lockstep", "llm/full"]
+LLM_SUITE = ["llm/short", "llm/lockstep"]
+
 ERROR_LINE = re.compile(r"^(ERROR:|TEST FAILED)|%Error|%Fatal|Assertion failed")
 PERF_LINE = re.compile(r"^PERF marker=(\d+) cycles=(\d+) instret=(\d+)$")
 RESULT_LINE = re.compile(r"^RESULT cycles=(\d+) instret=(\d+) compared=(\d+)$")
+STEP_LINE = re.compile(r"^STEP (\d+) cycle=(\d+) instret=(\d+)$")
+MIX_LINE = re.compile(r"^MIX (.*)$")
+STACK_LINE = re.compile(r"^STACK lowest_sp=([0-9a-f]+)$")
 
 
 # ---------------------------------------------------------------------------
@@ -152,17 +172,42 @@ def build_sim(config, bugs, waves=False):
     return sim_path(config, bugs, waves)
 
 
-def sim_command(sim, test, seed, bug, trap_tests, delay=0, waves=None):
+def sidecar(test, ext):
+    """A file next to the test program in build/sw/, or None."""
+    path = BUILD / "sw" / f"{test}.{ext}"
+    return path if path.exists() else None
+
+
+def test_kind(test, trap_tests):
+    if test in trap_tests:
+        return "trap"
+    if sidecar(test, "expected"):
+        return "output"
+    return "trace"
+
+
+def test_timeout(test):
+    path = sidecar(test, "timeout")
+    return int(path.read_text()) if path else RUN_TIMEOUT_S
+
+
+def sim_command(sim, test, seed, bug, trap_tests, delay=0, waves=None, uart=None):
     sw = BUILD / "sw" / test
     cmd = [str(sim),
            f"+hex={sw}.hex",
            f"+tohost={(Path(f'{sw}.tohost')).read_text().strip()}",
            f"+verilator+seed+{seed}",
            "+verilator+rand+reset+2"]
-    if test in trap_tests:
+    kind = test_kind(test, trap_tests)
+    if kind == "trap":
         cmd.append(f"+expect_trap_pc={Path(f'{sw}.trap_pc').read_text().strip()}")
-    else:
+    elif kind == "trace":
         cmd.append(f"+trace={sw}.trace")
+    else:
+        cmd.append(f"+uart={uart}")
+    plusargs = sidecar(test, "plusargs")
+    if plusargs:
+        cmd.extend(plusargs.read_text().split())
     if bug:
         cmd.append(f"+bug={bug}")
     if delay:
@@ -175,32 +220,60 @@ def sim_command(sim, test, seed, bug, trap_tests, delay=0, waves=None):
 # ---------------------------------------------------------------------------
 # Judging one run
 # ---------------------------------------------------------------------------
-def judge(test, log_text, returncode, timed_out, is_trap_test, delay=0):
-    """Returns (status, first_error_line, cycles, instret, compared, perf)."""
+def first_difference(got, expected):
+    """Describe where two texts first differ."""
+    n = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b), min(len(got), len(expected)))
+    return (f"UART output differs from the host build at byte {n} of {len(expected)}: "
+            f"expected {expected[n:n + 24]!r}, got {got[n:n + 24]!r}")
+
+
+def parse_log(log_text):
+    """The harness's summary lines: RESULT, PERF, STEP, MIX, STACK."""
+    info = {"perf": {}, "steps": [], "mix": None, "lowest_sp": None,
+            "cycles": None, "instret": None, "compared": None}
+    for line in log_text.splitlines():
+        if m := PERF_LINE.match(line):
+            info["perf"][int(m[1])] = (int(m[2]), int(m[3]))
+        elif m := RESULT_LINE.match(line):
+            info["cycles"], info["instret"], info["compared"] = int(m[1]), int(m[2]), int(m[3])
+        elif m := STEP_LINE.match(line):
+            info["steps"].append((int(m[2]), int(m[3])))
+        elif m := MIX_LINE.match(line):
+            info["mix"] = {k: int(v) for k, v in (kv.split("=") for kv in m[1].split())}
+        elif m := STACK_LINE.match(line):
+            info["lowest_sp"] = m[1]
+    return info
+
+
+def judge(test, log_text, returncode, timed_out, kind, delay=0, uart_text=None, expected=None,
+          timeout_s=RUN_TIMEOUT_S):
+    """Returns (status, first_error_line, cycles, instret, compared, perf).
+
+    kind: "trace" (compared with Spike), "trap" (must trap at a given pc) or
+    "output" (the UART output must equal `expected`)."""
     lines = log_text.splitlines()
-    perf, cycles, instret, compared = {}, None, None, None
+    info = parse_log(log_text)
+    perf, cycles, instret, compared = info["perf"], info["cycles"], info["instret"], info["compared"]
     first_error = None
     passed_line = False
     for line in lines:
-        if m := PERF_LINE.match(line):
-            perf[int(m[1])] = (int(m[2]), int(m[3]))
-        elif m := RESULT_LINE.match(line):
-            cycles, instret, compared = int(m[1]), int(m[2]), int(m[3])
-        elif line.startswith("TEST PASSED"):
+        if line.startswith("TEST PASSED"):
             passed_line = True
         if first_error is None and ERROR_LINE.search(line):
             first_error = line.strip()
 
     if timed_out:
-        return "timeout", f"wall-clock timeout after {RUN_TIMEOUT_S} s", cycles, instret, compared, perf
+        return "timeout", f"wall-clock timeout after {timeout_s} s", cycles, instret, compared, perf
 
     if first_error is None:
         if returncode != 0:
             first_error = f"simulator exited with code {returncode}"
         elif not passed_line:
             first_error = "no TEST PASSED line"
-        elif not is_trap_test and not compared:
+        elif kind == "trace" and not compared:
             first_error = "the trace comparison covered no instruction"
+        elif kind == "output" and uart_text != expected:
+            first_error = first_difference(uart_text or "", expected)
 
     # Checks of the runner on top of the harness verdict. The costs hold for
     # zero-wait memory only.
@@ -222,32 +295,45 @@ def judge(test, log_text, returncode, timed_out, is_trap_test, delay=0):
     # fail: a checker reported an error; crash: the simulator stopped with no verdict
     if re.search(r"timeout|watchdog", first_error):
         status = "timeout"
-    elif any(ERROR_LINE.search(line) for line in lines) or first_error.startswith(("perf", "expected", "the trace")):
+    elif any(ERROR_LINE.search(line) for line in lines) or first_error.startswith(
+            ("perf", "expected", "the trace", "UART")):
         status = "fail"
     else:
         status = "crash"
     return status, first_error, cycles, instret, compared, perf
 
 
-def run_one(job, log_dir, trap_tests, delay):
-    config, bug, test, seed, sim = job
-    log_path = log_dir / f"{config}{'-bug' + str(bug) if bug else ''}" / test / f"seed{seed}.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = sim_command(sim, test, seed, bug, trap_tests, delay)
+def run_and_judge(cmd, test, kind, delay, uart_path, timeout_s):
+    """Runs one simulation; returns (status, first, cycles, instret, compared, perf, out, wall)."""
     start = time.monotonic()
     timed_out = False
     try:
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                              errors="replace", timeout=RUN_TIMEOUT_S)
+                              errors="replace", timeout=timeout_s)
         out, rc = proc.stdout + proc.stderr, proc.returncode
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         rc, timed_out = -9, True
     wall = time.monotonic() - start
-    log_path.write_text(" ".join(shlex.quote(c) for c in cmd) + "\n" + out)
+    uart_text = expected = None
+    if kind == "output":
+        expected = sidecar(test, "expected").read_text(errors="replace")
+        uart_text = uart_path.read_text(errors="replace") if uart_path.exists() else ""
+    verdict = judge(test, out, rc, timed_out, kind, delay, uart_text, expected, timeout_s)
+    return (*verdict, out, wall)
 
-    status, first, cycles, instret, compared, perf = judge(
-        test, out, rc, timed_out, test in trap_tests, delay)
+
+def run_one(job, log_dir, trap_tests, delay):
+    config, bug, test, seed, sim = job
+    log_path = log_dir / f"{config}{'-bug' + str(bug) if bug else ''}" / test / f"seed{seed}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    uart_path = log_path.with_suffix(".uart")
+    kind = test_kind(test, trap_tests)
+    cmd = sim_command(sim, test, seed, bug, trap_tests, delay, uart=uart_path)
+    status, first, cycles, instret, compared, perf, out, wall = run_and_judge(
+        cmd, test, kind, delay, uart_path, test_timeout(test))
+    log_path.write_text(" ".join(shlex.quote(str(c)) for c in cmd) + "\n" + out)
+    info = parse_log(out)
     return {
         "test": test,
         "seed": seed,
@@ -262,6 +348,10 @@ def run_one(job, log_dir, trap_tests, delay):
         "wall_s": round(wall, 3),
         "log_path": str(log_path.relative_to(ROOT)),
         "perf": [{"marker": k, "cycles": c, "instret": i} for k, (c, i) in sorted(perf.items())],
+        "mix": info["mix"],
+        "lowest_sp": info["lowest_sp"],
+        "steps": info["steps"],
+        "uart_path": str(uart_path.relative_to(ROOT)) if kind == "output" else None,
     }
 
 
@@ -273,16 +363,19 @@ def cmd_run(args):
         sys.exit("regress.py: the nightly suite needs the random program generator "
                  "(phase 3), which does not exist yet")
 
-    all_tests = make_list("print-TESTS")
+    all_tests = make_list("print-TESTS") + LLM_TESTS
     trap_tests = set(make_list("print-TRAP_TESTS"))
-    tests = args.test or all_tests
+    if args.suite == "llm":
+        tests = args.test or LLM_SUITE
+    else:
+        tests = args.test or [t for t in all_tests if t not in LLM_TESTS]
     unknown = [t for t in tests if t not in all_tests]
     if unknown:
         sys.exit(f"regress.py: unknown test(s): {' '.join(unknown)}")
 
     suite = args.suite or "custom"
     bugs_build = suite == "bugs" or bool(args.bug)
-    if suite == "smoke":
+    if suite in ("smoke", "llm"):
         configs = args.config or make_list("print-CONFIGS")
     else:
         configs = args.config or ["mul_fast"]
@@ -294,7 +387,10 @@ def cmd_run(args):
 
     # Build once.
     print(f"regress: building {len(tests)} programs and their Spike traces")
-    make(f"-j{args.jobs}", "sw")
+    if any(t not in LLM_TESTS for t in tests):
+        make(f"-j{args.jobs}", "sw")
+    if any(t in LLM_TESTS for t in tests):
+        make(f"-j{args.jobs}", "llm-sw")
     sims = {c: build_sim(c, bugs_build) for c in configs}
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -342,11 +438,31 @@ def summarize(results, suite, out, delay=0):
     for config, runs in by_config.items():
         n_pass = sum(r["status"] == "pass" for r in runs)
         compared = sum(r["compared"] or 0 for r in runs)
-        print(f"{config:10} {n_pass}/{len(runs)} passed, "
-              f"{compared} instructions compared with Spike"
+        output = sum(1 for r in runs if r.get("uart_path") and r["status"] == "pass")
+        checks = []
+        if compared or not output:
+            checks.append(f"{compared} instructions compared with Spike")
+        if output:
+            checks.append(f"UART output equal to the host build's in {output} runs")
+        print(f"{config:10} {n_pass}/{len(runs)} passed, " + ", ".join(checks)
               + (" (no defect active, BUG_INJECT build)" if suite == "bugs" else "")
               + (f", memory delays up to {delay} cycles" if delay else ""))
         ok &= n_pass == len(runs)
+
+    llm = [r for r in clean if r["test"] in LLM_TESTS]
+    if llm:
+        print("language model (CPI = cycles / instret):")
+        for r in llm:
+            line = (f"  {r['config']:9} {r['test']:13} seed {r['seed']:<3} {r['status']:7}"
+                    f" cycles {r['cycles'] or 0:>12} instret {r['instret'] or 0:>12}")
+            if r["cycles"] and r["instret"]:
+                line += f" CPI {r['cycles'] / r['instret']:.3f}"
+            if r["test"] == "llm/lockstep":
+                line += f", {r['compared'] or 0} compared with Spike"
+            elif r["status"] == "pass" and r["uart_path"]:
+                last = (ROOT / r["uart_path"]).read_text().rstrip("\n").rsplit("\n", 1)[-1]
+                line += f", output = host build: {last}"
+            print(line)
 
     perf = {}
     for r in clean:
@@ -409,19 +525,20 @@ def cmd_repro(args):
         sys.exit(f"regress.py: no run {args.run_id} in the results")
     r = match[0]
     trap_tests = set(make_list("print-TRAP_TESTS"))
-    make("sw")
+    make("llm-sw" if r["test"] in LLM_TESTS else "sw")
     sim = build_sim(r["config"], r["bug_inject_build"], waves=True)
     out_dir = BUILD / "repro" / f"run{r['run_id']}"
     out_dir.mkdir(parents=True, exist_ok=True)
     waves = out_dir / "waves.fst"
+    uart = out_dir / "uart.txt"
+    kind = test_kind(r["test"], trap_tests)
     cmd = sim_command(sim, r["test"], r["seed"], r["bug_id"], trap_tests,
-                      r.get("delay", 0), waves=waves)
+                      r.get("delay", 0), waves=waves, uart=uart)
     print(" ".join(shlex.quote(str(c)) for c in cmd))
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, errors="replace")
+    status, first, *_, out, _wall = run_and_judge(cmd, r["test"], kind, r.get("delay", 0), uart,
+                                                  test_timeout(r["test"]))
     log = out_dir / "sim.log"
-    log.write_text(proc.stdout + proc.stderr)
-    status, first, *_ = judge(r["test"], proc.stdout + proc.stderr, proc.returncode, False,
-                              r["test"] in trap_tests, r.get("delay", 0))
+    log.write_text(out)
     print(f"status {status}" + (f": {first}" if first else ""))
     print(f"log   {log.relative_to(ROOT)}\nwaves {waves.relative_to(ROOT)}")
     return 0
@@ -437,7 +554,7 @@ def main():
     sub = ap.add_subparsers(dest="command", required=True)
 
     r = sub.add_parser("run", help="build once, run many, write results.jsonl")
-    r.add_argument("--suite", choices=["smoke", "nightly", "bugs"])
+    r.add_argument("--suite", choices=["smoke", "nightly", "bugs", "llm"])
     r.add_argument("--test", action="append", help="run only this test (repeatable)")
     r.add_argument("--config", action="append", help="RTL configuration (repeatable)")
     r.add_argument("--seeds", type=int, default=1, help="seeds per test (default 1)")

@@ -1,4 +1,5 @@
-# Lint, the phase 0 UVM hello-world and the phase 2 smoke suite on every push.
+# Lint, the phase 0 UVM hello-world, the phase 2 smoke suite and the phase 4
+# language model checks on every push.
 name: ci
 
 on:
@@ -36,6 +37,15 @@ jobs:
       - name: Smoke suite with random memory delays
         run: python3 scripts/regress.py run --suite smoke --delay 3 --seeds 3 --out build/results-delay.jsonl
 
+      - name: Language model on the host and Spike (unit tests, quality, exactness)
+        run: make llm
+
+      - name: Language model on the RTL (8 tokens, lockstep prefix)
+        run: python3 scripts/regress.py run --suite llm --out build/results-llm.jsonl
+
+      - name: Lockstep prefix with random memory delays
+        run: python3 scripts/regress.py run --suite llm --test llm/lockstep --delay 3 --seeds 3 --out build/results-llm-delay.jsonl
+
       - name: Keep results and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -44,4 +54,5 @@ jobs:
           path: |
             build/results*.jsonl
             build/runs/
+            build/llm/quality/
           if-no-files-found: ignore

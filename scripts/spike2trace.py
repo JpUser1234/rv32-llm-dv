@@ -26,6 +26,11 @@ Rules:
     a boot ROM at 0x1000 first)
   - stop after the store to tohost, which is included
   - fail on any line that the parser does not recognize
+
+With --max-records N the trace is a prefix: it stops after N records and
+needs no store to tohost, but the log must hold at least N. This is for long
+programs such as the language model, whose full log would not fit on disk
+(ARCHITECTURE.md 9.3 step 3); Spike's --instructions limits the log.
 """
 
 import argparse
@@ -104,10 +109,12 @@ def parse_line(line, lineno):
     return pc, insn, rd, rd_wdata, mem_op, mem_addr, mem_wdata
 
 
-def convert(lines, tohost):
+def convert(lines, tohost, max_records=0):
     out = []
     started = False
     for lineno, line in enumerate(lines, 1):
+        if max_records and len(out) == max_records:
+            return out
         line = line.rstrip("\n")
         if not line.strip():
             continue
@@ -122,6 +129,10 @@ def convert(lines, tohost):
             return out
     if not started:
         raise TraceError(f"no instruction at the reset PC {RESET_PC:#010x}")
+    if max_records:
+        if len(out) == max_records:
+            return out
+        raise TraceError(f"only {len(out)} records, --max-records asks for {max_records}")
     raise TraceError(f"no store to tohost ({tohost:#010x}) in the log")
 
 
@@ -129,12 +140,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("log", help="Spike log written with --log-commits")
     ap.add_argument("--tohost", required=True, help="address of tohost, hex")
+    ap.add_argument("--max-records", type=int, default=0,
+                    help="stop after this many records; the trace is then a prefix")
     ap.add_argument("-o", "--output", help="trace file (default: stdout)")
     args = ap.parse_args()
 
     try:
         with open(args.log) as f:
-            records = convert(f, int(args.tohost, 16))
+            records = convert(f, int(args.tohost, 16), args.max_records)
     except TraceError as e:
         sys.exit(f"spike2trace: {args.log}: {e}")
 

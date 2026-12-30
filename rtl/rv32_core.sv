@@ -333,6 +333,8 @@ module rv32_core
   // Raised only when operands are ready, MEM can take the instruction and the
   // access is aligned. None of these can change until the grant: EX stalls,
   // so MEM only drains and the operands are held by operand capture (B1).
+  // Write data comes from rs2, which only a store reads: a load drives zero,
+  // so its request signals stay stable too (docs/bugs/003).
   //
   // Injected defect 12 replays a store whose grant was delayed: it stays in
   // EX after the first grant, waits for that write's rvalid (B3), and issues
@@ -368,7 +370,7 @@ module rv32_core
   assign data_addr_o  = lsu_addr;
   assign data_we_o    = ex_ctrl_q.is_store;
   assign data_be_o    = lsu_be;
-  assign data_wdata_o = lsu_wdata;
+  assign data_wdata_o = ex_ctrl_q.is_store ? lsu_wdata : 32'd0;
 
   // ==========================================================================
   // EX: completion, redirect, trap

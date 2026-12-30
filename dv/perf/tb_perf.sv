@@ -23,19 +23,43 @@
 //                           cycles, at random (default 0: zero wait states).
 //                           The random numbers follow +verilator+seed.
 //   +max_cycles=<n>         give up after n cycles (default 10,000,000)
+//   +max_instr=<n>          with +trace: pass after n instructions, all compared
+//                           (a reference trace that covers only a prefix of a
+//                           long program, ARCHITECTURE.md 9.3 step 3)
+//   +uart=<file>            write the UART output to this file instead of the log
+//   +stack_limit=<hex>      fail if the stack pointer (x2) goes below this
+//                           address: the end of the program's data (_end)
+//   +step_marker=<id>       print a STEP line at each retirement of this marker
 //   +waves=<file>           dump an FST waveform (builds with -DWAVES only)
+//
+// Store scoreboard (ARCHITECTURE.md 6.3): every write granted on the data
+// port must match exactly one retired store, in order (address, byte
+// enables, data lanes), and every retired store one write. The trace
+// comparison cannot see a store that is issued twice with the same value;
+// this can. At the end no write may be left over, except, after
+// +max_instr, the up to two younger instructions already in MEM and EX.
 //
 // Performance markers: `slti x0, x0, <id>` retires without changing state.
 // Each marker closes the open region and opens region <id>. A region counts
 // the cycles and instructions from the retirement of its marker (excluded)
 // to the retirement of the next marker or the end of the test (included).
 //
-// Output: UART text as it arrives, then one line per region
-//   PERF marker=<id> cycles=<n> instret=<n>
-// then
+// Output: UART text as it arrives (unless +uart), a line
+//   STEP <k> cycle=<n> instret=<n>
+// at the k-th retirement of the +step_marker (absolute counts), then
+//   PERF marker=<id> cycles=<n> instret=<n>        one per region
+//   MIX loads=<n> stores=<n> mul=<n> div=<n> taken=<n> load_use=<n>
+//   STACK lowest_sp=<hex>
 //   RESULT cycles=<n> instret=<n> compared=<n>
 //   TEST PASSED | TEST FAILED: <reason>
 // The first problem is also printed as a line starting with "ERROR:".
+//
+// MIX counts what the zero-wait pipeline costs depend on (ARCHITECTURE.md
+// 5.4): taken = retired control transfers whose next pc is not pc + 4 (a taken
+// branch or a jump: 2 cycles each), load_use = a load followed directly by an
+// instruction that reads its rd (1 cycle), mul and div = M-unit operations.
+// Which registers an instruction reads is decoded here from its opcode, not
+// taken from the core's decoder.
 
 module tb_perf #(
   parameter bit FAST_MUL = 1'b1
@@ -90,15 +114,18 @@ module tb_perf #(
   // Test state and reporting
   // ==========================================================================
   longint unsigned cycle = 0, instret = 0, compared = 0, last_retire_cycle = 0, max_cycles = 0;
-  longint unsigned data_requests = 0, mem_retired = 0;
+  longint unsigned data_requests = 0, mem_retired = 0, max_instr = 0;
   bit              finished = 1'b0;
+  int              uart_fd = 0;
 
   task automatic end_test(input bit passed, input string reason);
     if (finished) return;
     finished = 1'b1;
     if (!passed) $display("ERROR: %s", reason);
     report_regions();
+    report_mix();
     $display("RESULT cycles=%0d instret=%0d compared=%0d", cycle, instret, compared);
+    if (uart_fd != 0) $fclose(uart_fd);
     if (passed) $display("TEST PASSED");
     else        $display("TEST FAILED: %s", reason);
     $finish;
@@ -180,6 +207,13 @@ module tb_perf #(
   bit          d_due = 1'b0;
   logic [31:0] d_rsp_data;
 
+  typedef struct packed {
+    logic [31:0] addr;
+    logic [3:0]  be;
+    logic [31:0] data;
+  } bus_write_t;
+  bus_write_t bus_writes [$];        // granted writes not yet matched by a retired store
+
   assign data_gnt = rst_n && data_req && d_gnt_wait == 0;
 
   always @(posedge clk) begin
@@ -199,6 +233,7 @@ module tb_perf #(
       int unsigned latency;
       logic [31:0] word;
       data_requests++;
+      if (data_we) bus_writes.push_back('{data_addr, data_be, data_wdata});
       word = '0;
       if (in_ram(data_addr)) begin
         if (data_we) begin
@@ -209,8 +244,13 @@ module tb_perf #(
         end
       end else if (data_addr == UART_ADDR) begin
         if (data_we && data_be[0]) begin
-          $write("%c", data_wdata[7:0]);
-          $fflush();
+          if (uart_fd != 0) begin
+            $fwrite(uart_fd, "%c", data_wdata[7:0]);
+            $fflush(uart_fd);
+          end else begin
+            $write("%c", data_wdata[7:0]);
+            $fflush();
+          end
         end
       end else begin
         end_test(1'b0, $sformatf("data access to unmapped address %08x", data_addr));
@@ -336,11 +376,72 @@ module tb_perf #(
   endfunction
 
   // ==========================================================================
+  // Instruction mix and stack depth (statistics, not checks of the core)
+  // ==========================================================================
+  localparam logic [6:0] OPC_LOAD = 7'b0000011, OPC_STORE = 7'b0100011, OPC_OP = 7'b0110011,
+                         OPC_OP_IMM = 7'b0010011, OPC_BRANCH = 7'b1100011, OPC_JALR = 7'b1100111;
+
+  longint unsigned n_loads = 0, n_stores = 0, n_mul = 0, n_div = 0, n_taken = 0, n_load_use = 0;
+  logic [4:0]      prev_load_rd = '0;      // rd of the previous retirement if it was a load
+  logic [31:0]     lowest_sp = '1, stack_limit = '0;
+  bit              has_stack_limit = 1'b0;
+
+  // Register reads by instruction format (RISC-V unprivileged ISA, chapter 2)
+  function automatic bit reads_rs1(input logic [31:0] insn);
+    return insn[6:0] inside {OPC_LOAD, OPC_STORE, OPC_OP, OPC_OP_IMM, OPC_BRANCH, OPC_JALR};
+  endfunction
+
+  function automatic bit reads_rs2(input logic [31:0] insn);
+    return insn[6:0] inside {OPC_STORE, OPC_OP, OPC_BRANCH};
+  endfunction
+
+  function automatic void count_mix(input rvfi_t r);
+    logic [6:0] opc;
+    opc = r.insn[6:0];
+    if (prev_load_rd != 5'd0 &&
+        ((reads_rs1(r.insn) && r.insn[19:15] == prev_load_rd) ||
+         (reads_rs2(r.insn) && r.insn[24:20] == prev_load_rd)))
+      n_load_use++;
+    prev_load_rd = (opc == OPC_LOAD) ? r.insn[11:7] : 5'd0;
+    if (opc == OPC_LOAD)  n_loads++;
+    if (opc == OPC_STORE) n_stores++;
+    if (opc == OPC_OP && r.insn[31:25] == 7'b0000001) begin
+      if (r.insn[14]) n_div++;            // funct3 4 to 7: DIV, DIVU, REM, REMU
+      else            n_mul++;
+    end
+    if (r.pc_wdata != r.pc_rdata + 32'd4) n_taken++;
+  endfunction
+
+  // Store scoreboard: the oldest unmatched bus write against a retired store.
+  task automatic match_store(input rvfi_t r);
+    bus_write_t w;
+    logic [31:0] lanes;
+    if (bus_writes.size() == 0) begin
+      end_test(1'b0, $sformatf("store scoreboard: a store retired without a write on the data port: %s",
+                               fmt_rvfi(r)));
+      return;
+    end
+    w = bus_writes.pop_front();
+    for (int b = 0; b < 4; b++) lanes[8*b +: 8] = {8{w.be[b]}};
+    if (w.addr != r.mem_addr || w.be != r.mem_wmask || (w.data & lanes) != (r.mem_wdata & lanes))
+      end_test(1'b0, $sformatf("store scoreboard: bus write addr %08x be %b data %08x, but the retired store is %s",
+                               w.addr, w.be, w.data, fmt_rvfi(r)));
+  endtask
+
+  function automatic void report_mix();
+    $display("MIX loads=%0d stores=%0d mul=%0d div=%0d taken=%0d load_use=%0d",
+             n_loads, n_stores, n_mul, n_div, n_taken, n_load_use);
+    if (lowest_sp != '1) $display("STACK lowest_sp=%08x", lowest_sp);
+  endfunction
+
+  // ==========================================================================
   // Retirement monitor
   // ==========================================================================
   logic [31:0] tohost, expect_trap_pc;
   bit          has_trace = 1'b0, expect_trap = 1'b0, trapped = 1'b0;
   string       extra;        // a trace record left over at the end
+  int          step_marker = -1;
+  longint unsigned n_steps = 0;
 
   always @(posedge clk) begin
     if (rst_n && !finished) begin
@@ -355,6 +456,15 @@ module tb_perf #(
           end_test(1'b0, $sformatf("instruction retired after the trap: %s", fmt_rvfi(rvfi)));
 
         if (has_trace && !rvfi.trap) compare_with_trace(rvfi);
+        if (!rvfi.trap) count_mix(rvfi);
+        if (!rvfi.trap && rvfi.mem_wmask != 4'b0) match_store(rvfi);
+
+        if (rvfi.rd_addr == 5'd2 && !rvfi.trap) begin
+          if (rvfi.rd_wdata < lowest_sp) lowest_sp = rvfi.rd_wdata;
+          if (has_stack_limit && rvfi.rd_wdata < stack_limit)
+            end_test(1'b0, $sformatf("stack overflow: sp = %08x is below +stack_limit %08x at pc %08x",
+                                     rvfi.rd_wdata, stack_limit, rvfi.pc_rdata));
+        end
 
         // slti x0, x0, <id>: opcode OP-IMM, funct3 010, rd = rs1 = x0
         if ((rvfi.insn & 32'h000F_FFFF) == 32'h0000_2013) begin
@@ -362,6 +472,21 @@ module tb_perf #(
           open_region  = int'(rvfi.insn[31:20]);
           open_cycle   = cycle;
           open_instret = instret;
+          if (open_region == step_marker) begin
+            $display("STEP %0d cycle=%0d instret=%0d", n_steps, cycle, instret);
+            n_steps++;
+          end
+        end
+
+        if (max_instr != 0 && instret == max_instr && !finished) begin
+          if (bus_writes.size() > 2)
+            end_test(1'b0, $sformatf("store scoreboard: %0d bus writes with no retired store",
+                                     bus_writes.size()));
+          else if (compared == max_instr)
+            end_test(1'b1, "");
+          else
+            end_test(1'b0, $sformatf("+max_instr=%0d reached with %0d instructions compared",
+                                     max_instr, compared));
         end
 
         if (rvfi.trap) begin
@@ -377,6 +502,9 @@ module tb_perf #(
               end_test(1'b0, "tohost written before the end of the trace");
             else if (has_trace && compared == 0)
               end_test(1'b0, "no instruction was compared with the trace");
+            else if (bus_writes.size() != 0)
+              end_test(1'b0, $sformatf("store scoreboard: %0d bus writes with no retired store",
+                                       bus_writes.size()));
             else
               end_test(1'b1, "");
           end else begin
@@ -408,7 +536,7 @@ module tb_perf #(
   // Start
   // ==========================================================================
   initial begin
-    string hex_path, trace_path, waves_path;
+    string hex_path, trace_path, waves_path, uart_path;
 
     if (!$value$plusargs("hex=%s", hex_path)) $fatal(1, "missing +hex=<file>");
     if (!$value$plusargs("tohost=%h", tohost)) $fatal(1, "missing +tohost=<hex>");
@@ -416,6 +544,16 @@ module tb_perf #(
     if (!$value$plusargs("max_cycles=%d", max_cycles)) max_cycles = 10_000_000;
     if (!$value$plusargs("delay=%d", max_delay)) max_delay = 0;
     if (max_delay > 0) $display("NOTE: memory delays of up to %0d cycles", max_delay);
+    if ($value$plusargs("max_instr=%d", max_instr)) begin
+      if (!$test$plusargs("trace=")) $fatal(1, "+max_instr needs +trace");
+      $display("NOTE: the test ends after %0d instructions (+max_instr)", max_instr);
+    end
+    has_stack_limit = $value$plusargs("stack_limit=%h", stack_limit);
+    if (!$value$plusargs("step_marker=%d", step_marker)) step_marker = -1;
+    if ($value$plusargs("uart=%s", uart_path)) begin
+      uart_fd = $fopen(uart_path, "w");
+      if (uart_fd == 0) $fatal(1, "cannot write +uart=%s", uart_path);
+    end
 
     has_trace = $value$plusargs("trace=%s", trace_path);
     if (has_trace) begin
